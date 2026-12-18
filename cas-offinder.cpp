@@ -329,7 +329,7 @@ void Cas_OFFinder::writeHeaders(const char* outfilename) {
 
 void Cas_OFFinder::compareAll(const char* outfilename, bool issummary) {
 	unsigned int i, j, dev_index;
-	unsigned int bulge_size, bulge_index;
+	unsigned int bulge_size, bulge_index, pad;
 	bool is_reversed_pam;
 	cl_ushort threshold;
 	string compare;
@@ -399,54 +399,51 @@ void Cas_OFFinder::compareAll(const char* outfilename, bool issummary) {
 							indicate_mismatches((cl_char*)strbuf, (cl_char*)compare.c_str());
 							for (j = 0; ((j < m_chrpos.size()) && (loci >= m_chrpos[j])); j++) idx = j;
 							for (auto &bi: ci.second.second) {
-								seq_dna = string(strbuf);
-								if (bi.second < 0) {
-									is_reversed_pam = true;
-									bulge_index = -bi.second;
-								} else {
-									if (m_directions[dev_index][i] == '-') {
-										is_reversed_pam = true;
+									// `is_reversed_pam` is a property of the *pattern* (whether the
+									// m_dnabulgesize padding Ns were appended rather than prepended),
+									// encoded in the sign of bi.second. It must not be conflated with
+									// the strand that this particular hit was found on.
+									is_reversed_pam = (bi.second < 0);
+									bulge_index = is_reversed_pam ? -bi.second : bi.second;
+
+									seq_dna = string(strbuf);
+									if (isnumeric(bi.first)) {
+										// dna bulge or none
+										bulge_size = (unsigned int)stoi(bi.first);
+										bulge_type = (bulge_size == 0) ? "X" : "DNA";
+										pad = m_dnabulgesize - bulge_size;
 									} else {
-										is_reversed_pam = false;
+										// rna bulge
+										bulge_size = (unsigned int)bi.first.size();
+										bulge_type = "RNA";
+										pad = m_dnabulgesize + bulge_size;
 									}
-									bulge_index = bi.second;
-								}
-								if (isnumeric(bi.first)) {
-									// dna bulge or none
-									bulge_size = (unsigned int)stoi(bi.first);
+
+									// Drop the `pad` padding Ns this compare string does not use. They sit
+									// at the tail of the pattern for a reversed PAM, and at its head
+									// otherwise.
 									if (is_reversed_pam) {
-										offset = 0;
-										seq_rna = compare.substr(0, bulge_index) + string(bulge_size, '-') + compare.substr(bulge_index + bulge_size);
+										seq_rna = compare.substr(0, m_patternlen - pad);
+										seq_dna = seq_dna.substr(0, m_patternlen - pad);
 									} else {
-										offset = m_dnabulgesize - bulge_size;
-										seq_rna = compare.substr(offset, bulge_index) + string(bulge_size, '-') + compare.substr(offset + bulge_index + bulge_size);
-										seq_dna = seq_dna.substr(offset);
+										seq_rna = compare.substr(pad);
+										seq_dna = seq_dna.substr(pad);
 									}
-									if (bulge_size == 0) {
-										bulge_type = "X";
-										if (is_reversed_pam) {
-											seq_rna = seq_rna.substr(0, seq_rna.size() - m_dnabulgesize);
-											seq_dna = seq_dna.substr(0, seq_dna.size() - m_dnabulgesize);
-										}
-									} else {
-										bulge_type = "DNA";
-									}
-								} else {
-									// rna bulge
-									bulge_size = (unsigned int)bi.first.size();
-									if (is_reversed_pam) {
-										offset = 0;
-										seq_rna = compare.substr(0, bulge_index) + bi.first + compare.substr(bulge_index);
+
+									// bulge_index is relative to the trimmed sequences.
+									if (bulge_type == "RNA") {
+										seq_rna = seq_rna.substr(0, bulge_index) + bi.first + seq_rna.substr(bulge_index);
 										seq_dna = seq_dna.substr(0, bulge_index) + string(bulge_size, '-') + seq_dna.substr(bulge_index);
-										seq_rna = seq_rna.substr(0, seq_rna.size() - m_dnabulgesize - bulge_size);
-										seq_dna = seq_dna.substr(0, seq_dna.size() - m_dnabulgesize - bulge_size);
-									} else {
-										offset = m_dnabulgesize + bulge_size;
-										seq_rna = compare.substr(offset, bulge_index) + bi.first + compare.substr(offset + bulge_index);
-										seq_dna = seq_dna.substr(offset, bulge_index) + string(bulge_size, '-') + seq_dna.substr(offset + bulge_index);
+									} else if (bulge_size > 0) {
+										seq_rna = seq_rna.substr(0, bulge_index) + string(bulge_size, '-') + seq_rna.substr(bulge_index + bulge_size);
 									}
-									bulge_type = "RNA";
-								}
+
+									// The trimmed-away padding shifts the reported start coordinate only
+									// when it lay at the genomic *left* edge of the match window. seq_dna
+									// is printed in the orientation of the hit, so the padding is at that
+									// edge iff the pattern and the hit agree on direction.
+									offset = (is_reversed_pam == (m_directions[dev_index][i] == '-')) ? (int)pad : 0;
+
 								(*fo) << id << "\t" << bulge_type << "\t" << seq_rna << "\t" << seq_dna << "\t" << m_chrnames[idx] << "\t" << loci - m_chrpos[idx] + offset << "\t" << m_directions[dev_index][i] << "\t" << m_mmcounts[dev_index][i] << "\t" << bulge_size << endl;
 								if (issummary) {
 									snprintf(key, 10000, "%s,%s,%d,%d", id.c_str(), bulge_type.c_str(), bulge_size, m_mmcounts[dev_index][i]);
@@ -660,10 +657,15 @@ void Cas_OFFinder::parseInput(istream& input) {
 						} else {
 							compare = string(preNcnt, 'N') + sline[0].substr(0, j) + string(i, 'N') + sline[0].substr(j);
 						}
-						if (compare == tmp)
+						if (compare == tmp) {
+							// Inserting i Ns here just reproduces the unbulged pattern;
+							// register it once, not once per bulge size.
+							if (i > 1)
+								continue;
 							bi = make_pair("0", (is_reversed_pam?-j:j));
-						else
+						} else {
 							bi = make_pair(to_string(i), (is_reversed_pam?-j:j));
+						}
 						add_compare(compare, ci, bi);
 					}
 				}
